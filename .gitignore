@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+models/*.onnx
+models/*.tmp
+pornstars_db_embeddings.npz
+*.tmp.npz
+shard_*.npz
+shards/
