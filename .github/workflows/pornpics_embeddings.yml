@@ -18,6 +18,16 @@ on:
         required: false
         default: "pornstars_db_with_pornpics"
         type: string
+      catalog_file:
+        description: "Locally scraped catalog JSON in repo root"
+        required: false
+        default: "site_pornpics.json"
+        type: string
+      output_artifact:
+        description: "Output artifact name"
+        required: false
+        default: "pornstars_db_with_pornpics"
+        type: string
 
 permissions:
   contents: read
@@ -42,11 +52,11 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Prepare locally scraped PornPics catalog
+      - name: Prepare locally scraped catalog
         run: |
           mkdir -p site_catalogs
-          cp site_pornpics.json site_catalogs/site_pornpics.json
-          ls -lh site_catalogs/site_pornpics.json
+          cp "${{ inputs.catalog_file || 'site_pornpics.json' }}" site_catalogs/site_input.json
+          ls -lh site_catalogs/site_input.json
 
       - name: Download latest base artifact
         env:
@@ -71,7 +81,7 @@ jobs:
         run: |
           python multisite_embed.py \
             --dedup \
-            --site-glob "site_catalogs/site_pornpics.json" \
+            --site-glob "site_catalogs/site_input.json" \
             --db base_db.json \
             --base-npz base_embeddings.npz \
             --output pornpics_new.json
@@ -191,10 +201,10 @@ jobs:
             --out-npz pornstars_db_embeddings.npz
           ls -lh pornstars_db.json pornstars_db_embeddings.npz
 
-      - name: Upload final DB + embeddings with PornPics
+      - name: Upload final DB + embeddings
         uses: actions/upload-artifact@v4
         with:
-          name: pornstars_db_with_pornpics
+          name: ${{ inputs.output_artifact || 'pornstars_db_with_pornpics' }}
           path: |
             pornstars_db.json
             pornstars_db_embeddings.npz
