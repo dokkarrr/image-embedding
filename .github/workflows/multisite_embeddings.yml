@@ -1,0 +1,228 @@
+name: Scrape & Embed 7 Sites (Visible Faces Only, Skip Existing)
+
+on:
+  workflow_dispatch:
+    inputs:
+      workers:
+        description: "Parallel threads per embed shard"
+        required: false
+        default: "8"
+        type: string
+      base_run_id:
+        description: "Previous workflow run ID containing pornstars_db_full_merged artifact"
+        required: false
+        default: "51826535643"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  scrape:
+    name: Scrape ${{ matrix.site }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        site: [pornhub, xvideos, naughtyamerica, brazzers, bangbros, vixen, bellesa]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Scrape ${{ matrix.site }}
+        run: python multisite_embed.py --scrape-site ${{ matrix.site }} --workers 10 --output site_${{ matrix.site }}.json
+
+      - name: Upload site catalog
+        uses: actions/upload-artifact@v4
+        with:
+          name: site-catalog-${{ matrix.site }}
+          path: site_${{ matrix.site }}.json
+          retention-days: 5
+
+  dedup:
+    name: Deduplicate Against Existing DB & Embeddings
+    needs: scrape
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Download latest merged DB + embeddings artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download ${{ inputs.base_run_id || '51826535643' }} \
+            --name pornstars_db_full_merged \
+            --dir base_art || true
+          if [ -f base_art/pornstars_db.json ]; then
+            mv base_art/pornstars_db.json base_db.json
+          else
+            cp pornstars_db.json base_db.json
+          fi
+          if [ -f base_art/pornstars_db_embeddings.npz ]; then
+            mv base_art/pornstars_db_embeddings.npz base_embeddings.npz
+          elif [ -f pornstars_db_embeddings.npz ]; then
+            cp pornstars_db_embeddings.npz base_embeddings.npz
+          fi
+          ls -lh base_db.json base_embeddings.npz
+
+      - name: Download all scraped site catalogs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: site-catalog-*
+          path: site_catalogs
+
+      - name: Filter out already-existing performers
+        run: |
+          python multisite_embed.py \
+            --dedup \
+            --site-glob "site_catalogs/**/site_*.json" \
+            --db base_db.json \
+            --base-npz base_embeddings.npz \
+            --output new_candidates.json
+
+      - name: Upload new candidates
+        uses: actions/upload-artifact@v4
+        with:
+          name: multisite-new-candidates
+          path: new_candidates.json
+          retention-days: 5
+
+  embed:
+    name: Embed Shard ${{ matrix.shard }} / 20
+    needs: dedup
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Cache ONNX models
+        uses: actions/cache@v4
+        with:
+          path: models
+          key: arcface-yunet-models-v1
+
+      - name: Download new candidates
+        uses: actions/download-artifact@v4
+        with:
+          name: multisite-new-candidates
+
+      - name: Embed visible faces in shard ${{ matrix.shard }}
+        run: |
+          python multisite_embed.py \
+            --embed-shard \
+            --input new_candidates.json \
+            --shard-index ${{ matrix.shard }} \
+            --num-shards 20 \
+            --workers ${{ inputs.workers || '8' }} \
+            --out-prefix shard_${{ matrix.shard }}
+
+      - name: Upload shard artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ms-shard-${{ matrix.shard }}
+          path: |
+            shard_${{ matrix.shard }}.npz
+            shard_${{ matrix.shard }}_meta.json
+          retention-days: 5
+
+  merge:
+    name: Merge 20 Shards into Final DB
+    needs: embed
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Download latest merged DB + embeddings artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download ${{ inputs.base_run_id || '51826535643' }} \
+            --name pornstars_db_full_merged \
+            --dir base_art || true
+          if [ -f base_art/pornstars_db.json ]; then
+            mv base_art/pornstars_db.json base_db.json
+          else
+            cp pornstars_db.json base_db.json
+          fi
+          if [ -f base_art/pornstars_db_embeddings.npz ]; then
+            mv base_art/pornstars_db_embeddings.npz base_embeddings.npz
+          elif [ -f pornstars_db_embeddings.npz ]; then
+            cp pornstars_db_embeddings.npz base_embeddings.npz
+          fi
+
+      - name: Download all 20 shard artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ms-shard-*
+          path: shards
+
+      - name: Merge new visible-face models into final DB + embeddings
+        run: |
+          python multisite_embed.py \
+            --merge \
+            --db base_db.json \
+            --base-npz base_embeddings.npz \
+            --shards-glob "shards/**/shard_*.npz" \
+            --out-db pornstars_db.json \
+            --out-npz pornstars_db_embeddings.npz
+          ls -lh pornstars_db.json pornstars_db_embeddings.npz
+
+      - name: Upload final ultimate DB + embeddings
+        uses: actions/upload-artifact@v4
+        with:
+          name: pornstars_db_ultimate
+          path: |
+            pornstars_db.json
+            pornstars_db_embeddings.npz
+          retention-days: 30
