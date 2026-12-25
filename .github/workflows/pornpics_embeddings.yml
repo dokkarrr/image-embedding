@@ -1,0 +1,195 @@
+name: Scrape & Embed PornPics (Pages 1-527, Visible Faces Only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      workers:
+        description: "Parallel threads per embed shard"
+        required: false
+        default: "8"
+        type: string
+      base_run_id:
+        description: "Previous workflow run ID containing pornstars_db_with_iafd artifact"
+        required: false
+        default: "51834052981"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  scrape_dedup:
+    name: Scrape PornPics (p1-527) & Skip Existing DB Models
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Scrape PornPics pages 1 to 527
+        run: |
+          mkdir -p site_catalogs
+          python multisite_embed.py --scrape-site pornpics --workers 16 --output site_catalogs/site_pornpics.json
+
+      - name: Download latest pornstars_db_with_iafd artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download ${{ inputs.base_run_id || '51834052981' }} \
+            --name pornstars_db_with_iafd \
+            --dir base_art || true
+          if [ -f base_art/pornstars_db.json ]; then
+            mv base_art/pornstars_db.json base_db.json
+          else
+            cp pornstars_db.json base_db.json
+          fi
+          if [ -f base_art/pornstars_db_embeddings.npz ]; then
+            mv base_art/pornstars_db_embeddings.npz base_embeddings.npz
+          elif [ -f pornstars_db_embeddings.npz ]; then
+            cp pornstars_db_embeddings.npz base_embeddings.npz
+          fi
+          ls -lh base_db.json base_embeddings.npz
+
+      - name: Skip models already in DB or embeddings
+        run: |
+          python multisite_embed.py \
+            --dedup \
+            --site-glob "site_catalogs/site_pornpics.json" \
+            --db base_db.json \
+            --base-npz base_embeddings.npz \
+            --output pornpics_new.json
+
+      - name: Upload new PornPics candidates
+        uses: actions/upload-artifact@v4
+        with:
+          name: pornpics-new-candidates
+          path: pornpics_new.json
+          retention-days: 5
+
+  embed:
+    name: Embed PornPics Shard ${{ matrix.shard }} / 20
+    needs: scrape_dedup
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Cache ONNX models
+        uses: actions/cache@v4
+        with:
+          path: models
+          key: arcface-yunet-models-v1
+
+      - name: Download new PornPics candidates
+        uses: actions/download-artifact@v4
+        with:
+          name: pornpics-new-candidates
+
+      - name: Embed visible faces in shard ${{ matrix.shard }}
+        run: |
+          python multisite_embed.py \
+            --embed-shard \
+            --input pornpics_new.json \
+            --shard-index ${{ matrix.shard }} \
+            --num-shards 20 \
+            --workers ${{ inputs.workers || '8' }} \
+            --out-prefix pp_shard_${{ matrix.shard }}
+
+      - name: Upload shard artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pp-shard-${{ matrix.shard }}
+          path: |
+            pp_shard_${{ matrix.shard }}.npz
+            pp_shard_${{ matrix.shard }}_meta.json
+          retention-days: 5
+
+  merge:
+    name: Merge PornPics Shards into Final DB
+    needs: embed
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Download latest pornstars_db_with_iafd artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download ${{ inputs.base_run_id || '51834052981' }} \
+            --name pornstars_db_with_iafd \
+            --dir base_art || true
+          if [ -f base_art/pornstars_db.json ]; then
+            mv base_art/pornstars_db.json base_db.json
+          else
+            cp pornstars_db.json base_db.json
+          fi
+          if [ -f base_art/pornstars_db_embeddings.npz ]; then
+            mv base_art/pornstars_db_embeddings.npz base_embeddings.npz
+          elif [ -f pornstars_db_embeddings.npz ]; then
+            cp pornstars_db_embeddings.npz base_embeddings.npz
+          fi
+
+      - name: Download all 20 PornPics shard artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pp-shard-*
+          path: shards
+
+      - name: Merge PornPics visible-face models into final DB
+        run: |
+          python multisite_embed.py \
+            --merge \
+            --db base_db.json \
+            --base-npz base_embeddings.npz \
+            --shards-glob "shards/**/pp_shard_*.npz" \
+            --out-db pornstars_db.json \
+            --out-npz pornstars_db_embeddings.npz
+          ls -lh pornstars_db.json pornstars_db_embeddings.npz
+
+      - name: Upload final DB + embeddings with PornPics
+        uses: actions/upload-artifact@v4
+        with:
+          name: pornstars_db_with_pornpics
+          path: |
+            pornstars_db.json
+            pornstars_db_embeddings.npz
+          retention-days: 30

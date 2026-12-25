@@ -275,6 +275,34 @@ def _scrape_bellesa(max_pages: int = 164, workers: int = 6) -> list[dict[str, st
     return _run_paged("bellesa", range(1, max_pages + 1), _one, workers=workers)
 
 
+def _scrape_pornpics(max_pages: int = 527, workers: int = 12) -> list[dict[str, str]]:
+    card_re = re.compile(r"<li[^>]*class=['\"]thumbwook[^>]*>(.*?)</li>", re.I | re.S)
+    name_re = re.compile(r'class=["\']m-name["\']>([^<]+)</span>|\balt=[\'"]([^\'"]+)[\'"]', re.I)
+    dsrc_re = re.compile(r"data-src=['\"](https?://[^'\"]+)['\"]", re.I)
+    src_re = re.compile(r"\bsrc=['\"](https?://[^'\"]+)['\"]", re.I)
+
+    def _one(pg: int) -> list[dict[str, str]]:
+        u = "https://www.pornpics.com/pornstars/" if pg == 1 else f"https://www.pornpics.com/pornstars/{pg}/"
+        txt = _fetch_text(u, timeout=20, retries=3)
+        out: list[dict[str, str]] = []
+        for card in card_re.findall(txt):
+            nm = name_re.search(card)
+            if not nm:
+                continue
+            name = _clean_name(nm.group(1) or nm.group(2) or "")
+            im = dsrc_re.search(card) or src_re.search(card)
+            if not im:
+                continue
+            img_u = html.unescape(im.group(1)).strip()
+            if "1px.png" in img_u or _is_bad_img(img_u):
+                continue
+            if name:
+                out.append({"name": name, "gender": "", "image": img_u, "source": "pornpics"})
+        return out
+
+    return _run_paged("pornpics", range(1, max_pages + 1), _one, workers=workers)
+
+
 def _run_paged(label: str, pages, fn, workers: int = 10) -> list[dict[str, str]]:
     t0 = time.monotonic()
     page_list = list(pages)
@@ -319,6 +347,8 @@ def scrape_site(site: str, out_json: Path, workers: int = 10) -> int:
         items = _scrape_vixen(21, workers=min(workers, 6))
     elif site == "bellesa":
         items = _scrape_bellesa(164, workers=min(workers, 6))
+    elif site == "pornpics":
+        items = _scrape_pornpics(527, workers=workers)
     else:
         raise ValueError(f"Unknown site: {site}")
 
