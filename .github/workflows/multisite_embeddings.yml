@@ -9,9 +9,14 @@ on:
         default: "8"
         type: string
       base_run_id:
-        description: "Previous workflow run ID containing pornstars_db_full_merged artifact"
+        description: "Workflow run ID containing pornstars_db_full_merged artifact"
         required: false
         default: "51826535643"
+        type: string
+      scrape_run_id:
+        description: "Workflow run ID with existing site-catalog-* artifacts (pornhub, xvideos, bellesa)"
+        required: false
+        default: "51829270324"
         type: string
 
 permissions:
@@ -19,41 +24,8 @@ permissions:
   actions: read
 
 jobs:
-  scrape:
-    name: Scrape ${{ matrix.site }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        site: [pornhub, xvideos, naughtyamerica, brazzers, bangbros, vixen, bellesa]
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: "pip"
-
-      - name: Install dependencies
-        run: pip install -r requirements.txt
-
-      - name: Scrape ${{ matrix.site }}
-        run: python multisite_embed.py --scrape-site ${{ matrix.site }} --workers 10 --output site_${{ matrix.site }}.json
-
-      - name: Upload site catalog
-        uses: actions/upload-artifact@v4
-        with:
-          name: site-catalog-${{ matrix.site }}
-          path: site_${{ matrix.site }}.json
-          retention-days: 5
-
   dedup:
-    name: Deduplicate Against Existing DB & Embeddings
-    needs: scrape
+    name: Deduplicate All 7 Sites Against Existing DB & Embeddings
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -89,11 +61,18 @@ jobs:
           fi
           ls -lh base_db.json base_embeddings.npz
 
-      - name: Download all scraped site catalogs
-        uses: actions/download-artifact@v4
-        with:
-          pattern: site-catalog-*
-          path: site_catalogs
+      - name: Download scraped catalogs from run ${{ inputs.scrape_run_id || '51829270324' }} + include local geo-unblocked sites
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p site_catalogs
+          for art in site-catalog-pornhub site-catalog-xvideos site-catalog-bellesa; do
+            gh run download ${{ inputs.scrape_run_id || '51829270324' }} --name "$art" --dir "site_catalogs/$art" || true
+          done
+          if [ -f local_sites_catalog.json ]; then
+            cp local_sites_catalog.json site_catalogs/site_local_4sites.json
+          fi
+          ls -lh site_catalogs site_catalogs/*/* || true
 
       - name: Filter out already-existing performers
         run: |
@@ -167,6 +146,7 @@ jobs:
   merge:
     name: Merge 20 Shards into Final DB
     needs: embed
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
