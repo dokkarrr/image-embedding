@@ -9,9 +9,14 @@ on:
         default: "8"
         type: string
       base_run_id:
-        description: "Previous workflow run ID containing pornstars_db_with_iafd artifact"
+        description: "Previous workflow run ID containing base artifact"
         required: false
-        default: "51834052981"
+        default: "51844998782"
+        type: string
+      base_artifact:
+        description: "Artifact name to download from base_run_id"
+        required: false
+        default: "pornstars_db_with_pornpics"
         type: string
 
 permissions:
@@ -43,12 +48,12 @@ jobs:
           cp site_pornpics.json site_catalogs/site_pornpics.json
           ls -lh site_catalogs/site_pornpics.json
 
-      - name: Download latest pornstars_db_with_iafd artifact
+      - name: Download latest base artifact
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh run download ${{ inputs.base_run_id || '51834052981' }} \
-            --name pornstars_db_with_iafd \
+          gh run download ${{ inputs.base_run_id || '51844998782' }} \
+            --name "${{ inputs.base_artifact || 'pornstars_db_with_pornpics' }}" \
             --dir base_art || true
           if [ -f base_art/pornstars_db.json ]; then
             mv base_art/pornstars_db.json base_db.json
@@ -151,12 +156,12 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Download latest pornstars_db_with_iafd artifact
+      - name: Download latest base artifact
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh run download ${{ inputs.base_run_id || '51834052981' }} \
-            --name pornstars_db_with_iafd \
+          gh run download ${{ inputs.base_run_id || '51844998782' }} \
+            --name "${{ inputs.base_artifact || 'pornstars_db_with_pornpics' }}" \
             --dir base_art || true
           if [ -f base_art/pornstars_db.json ]; then
             mv base_art/pornstars_db.json base_db.json
