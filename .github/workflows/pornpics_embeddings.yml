@@ -37,10 +37,11 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Scrape PornPics pages 1 to 527
+      - name: Prepare locally scraped PornPics catalog
         run: |
           mkdir -p site_catalogs
-          python multisite_embed.py --scrape-site pornpics --workers 16 --output site_catalogs/site_pornpics.json
+          cp site_pornpics.json site_catalogs/site_pornpics.json
+          ls -lh site_catalogs/site_pornpics.json
 
       - name: Download latest pornstars_db_with_iafd artifact
         env:
