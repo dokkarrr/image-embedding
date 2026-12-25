@@ -126,8 +126,35 @@ def _l2_normalize(vec: np.ndarray) -> np.ndarray:
     return v
 
 
+def _valid_face_geometry(yunet_row: np.ndarray) -> bool:
+    """Reject anatomically impossible YuNet false-positive detections before embedding."""
+    fw, fh = float(yunet_row[2]), float(yunet_row[3])
+    if fw <= 0 or fh <= 0:
+        return False
+    aspect = fh / fw
+    if aspect < 0.55 or aspect > 2.4:
+        return False
+    le_x, le_y = float(yunet_row[4]), float(yunet_row[5])
+    re_x, re_y = float(yunet_row[6]), float(yunet_row[7])
+    nose_y = float(yunet_row[9])
+    ml_y, mr_y = float(yunet_row[11]), float(yunet_row[13])
+
+    eye_dist = float(np.hypot(re_x - le_x, re_y - le_y))
+    if eye_dist < fw * 0.12 or eye_dist > fw * 0.85:
+        return False
+    eye_y = 0.5 * (le_y + re_y)
+    mouth_y = 0.5 * (ml_y + mr_y)
+    if mouth_y <= eye_y + fh * 0.08:
+        return False
+    if nose_y < eye_y - fh * 0.10 or nose_y > mouth_y + fh * 0.10:
+        return False
+    return True
+
+
 def _align_face_112(bgr: np.ndarray, yunet_row: np.ndarray) -> np.ndarray | None:
     """Warp BGR image to standard 112x112 ArcFace aligned crop using YuNet's 5 landmarks."""
+    if not _valid_face_geometry(yunet_row):
+        return None
     pts = np.array(
         [
             [yunet_row[4], yunet_row[5]],
@@ -138,10 +165,10 @@ def _align_face_112(bgr: np.ndarray, yunet_row: np.ndarray) -> np.ndarray | None
         ],
         dtype=np.float32,
     )
-    M, _ = cv2.estimateAffinePartial2D(pts, _ARCFACE_DST, method=cv2.LMEDS)
+    M, _ = cv2.estimateAffinePartial2D(pts, _ARCFACE_DST, method=cv2.RANSAC, ransacReprojThreshold=100.0)
     if M is None:
         return None
-    return cv2.warpAffine(bgr, M, (112, 112), flags=cv2.INTER_LINEAR, borderValue=0.0)
+    return cv2.warpAffine(bgr, M, (112, 112), flags=cv2.INTER_CUBIC, borderValue=0.0)
 
 
 def _face_sharpness(bgr: np.ndarray, box: tuple[int, int, int, int]) -> float:
@@ -166,7 +193,7 @@ class FaceEngine:
     def __init__(
         self,
         models_dir: Path = MODELS_DIR,
-        score_threshold: float = 0.65,
+        score_threshold: float = 0.78,
         nms_threshold: float = 0.3,
         max_side: int = 1280,
     ):
@@ -217,6 +244,52 @@ class FaceEngine:
             return _l2_normalize(e1 + e2)
         return e1
 
+    def _refine_small_face_112(
+        self,
+        bgr: np.ndarray,
+        box: tuple[int, int, int, int],
+    ) -> np.ndarray | None:
+        """
+        For small/low-res faces (< 112px), crop a padded ROI, bicubic-upscale so the
+        face is ~200px, and re-run YuNet for much more accurate 5-point landmarks.
+        """
+        fx, fy, fw, fh = box
+        h_img, w_img = bgr.shape[:2]
+        pad_x = int(fw * 0.65)
+        pad_y = int(fh * 0.65)
+        x0 = max(0, fx - pad_x)
+        y0 = max(0, fy - pad_y)
+        x1 = min(w_img, fx + fw + pad_x)
+        y1 = min(h_img, fy + fh + pad_y)
+        if x1 - x0 < 20 or y1 - y0 < 20:
+            return None
+
+        roi = bgr[y0:y1, x0:x1]
+        up_scale = min(3.5, 200.0 / float(max(1, min(fw, fh))))
+        if up_scale <= 1.25:
+            return None
+
+        up_w = int(roi.shape[1] * up_scale)
+        up_h = int(roi.shape[0] * up_scale)
+        up_roi = cv2.resize(roi, (up_w, up_h), interpolation=cv2.INTER_CUBIC)
+        self._detector.setInputSize((up_w, up_h))
+        _, sub_faces = self._detector.detect(up_roi)
+        if sub_faces is None or len(sub_faces) == 0:
+            return None
+
+        # Pick the face closest to the ROI center with highest confidence
+        cx, cy = up_w * 0.5, up_h * 0.5
+        best_row = min(
+            sub_faces,
+            key=lambda r: (
+                float(np.hypot((r[0] + r[2] * 0.5) - cx, (r[1] + r[3] * 0.5) - cy)) / max(1.0, up_w)
+                - float(r[14]) * 0.5
+            ),
+        )
+        if float(best_row[14]) < 0.72:
+            return None
+        return _align_face_112(up_roi, best_row)
+
     def detect_and_embed_bgr(
         self,
         bgr: np.ndarray,
@@ -256,7 +329,11 @@ class FaceEngine:
                 continue
 
             try:
-                aligned = _align_face_112(img, row)
+                aligned = None
+                if min(fw, fh) < 112.0:
+                    aligned = self._refine_small_face_112(img, box)
+                if aligned is None:
+                    aligned = _align_face_112(img, row)
                 if aligned is None:
                     continue
                 emb = self._embed_aligned_112(aligned, use_flip_tta=use_flip_tta)
@@ -302,19 +379,6 @@ class FaceEngine:
             max_faces=max_faces,
             use_flip_tta=use_flip_tta,
         )
-
-    def extract_primary_embedding_pil(self, pil_img: Image.Image) -> np.ndarray | None:
-        """Extract the single best 512-d ArcFace embedding from a portrait/headshot image."""
-        faces = self.detect_and_embed_pil(
-            pil_img,
-            min_face_size=24,
-            min_sharpness=5.0,
-            max_faces=1,
-            use_flip_tta=True,
-        )
-        if not faces:
-            return None
-        return faces[0]["embedding"]
 
 
 _SINGLETON_ENGINE: FaceEngine | None = None
