@@ -1,0 +1,162 @@
+name: Scrape & Embed IAFD Sitemap (Visible Faces Only, Skip Existing)
+
+on:
+  workflow_dispatch:
+    inputs:
+      sitemap_url:
+        description: "IAFD person sitemap URL"
+        required: false
+        default: "https://www.iafd.com/sitemap_person_0.xml"
+        type: string
+      workers:
+        description: "Polite parallel threads per shard"
+        required: false
+        default: "3"
+        type: string
+      delay:
+        description: "Seconds delay per request per thread"
+        required: false
+        default: "0.35"
+        type: string
+      base_run_id:
+        description: "Previous workflow run ID containing pornstars_db_ultimate artifact"
+        required: false
+        default: "51832188906"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  embed:
+    name: IAFD Shard ${{ matrix.shard }} / 20
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Cache ONNX models
+        uses: actions/cache@v4
+        with:
+          path: models
+          key: arcface-yunet-models-v1
+
+      - name: Download latest pornstars_db_ultimate artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download ${{ inputs.base_run_id || '51832188906' }} \
+            --name pornstars_db_ultimate \
+            --dir base_art || true
+          if [ -f base_art/pornstars_db.json ]; then
+            mv base_art/pornstars_db.json base_db.json
+          else
+            cp pornstars_db.json base_db.json
+          fi
+          if [ -f base_art/pornstars_db_embeddings.npz ]; then
+            mv base_art/pornstars_db_embeddings.npz base_embeddings.npz
+          elif [ -f pornstars_db_embeddings.npz ]; then
+            cp pornstars_db_embeddings.npz base_embeddings.npz
+          fi
+
+      - name: Scrape & embed IAFD shard ${{ matrix.shard }}
+        run: |
+          python iafd_embed.py \
+            --embed-shard \
+            --sitemap-url "${{ inputs.sitemap_url || 'https://www.iafd.com/sitemap_person_0.xml' }}" \
+            --db base_db.json \
+            --base-npz base_embeddings.npz \
+            --shard-index ${{ matrix.shard }} \
+            --num-shards 20 \
+            --workers ${{ inputs.workers || '3' }} \
+            --delay ${{ inputs.delay || '0.35' }} \
+            --out-prefix iafd_shard_${{ matrix.shard }}
+
+      - name: Upload shard artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: iafd-shard-${{ matrix.shard }}
+          path: |
+            iafd_shard_${{ matrix.shard }}.npz
+            iafd_shard_${{ matrix.shard }}_meta.json
+          retention-days: 5
+
+  merge:
+    name: Merge IAFD Shards into Ultimate DB
+    needs: embed
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Download latest pornstars_db_ultimate artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download ${{ inputs.base_run_id || '51832188906' }} \
+            --name pornstars_db_ultimate \
+            --dir base_art || true
+          if [ -f base_art/pornstars_db.json ]; then
+            mv base_art/pornstars_db.json base_db.json
+          else
+            cp pornstars_db.json base_db.json
+          fi
+          if [ -f base_art/pornstars_db_embeddings.npz ]; then
+            mv base_art/pornstars_db_embeddings.npz base_embeddings.npz
+          elif [ -f pornstars_db_embeddings.npz ]; then
+            cp pornstars_db_embeddings.npz base_embeddings.npz
+          fi
+
+      - name: Download all 20 IAFD shard artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: iafd-shard-*
+          path: shards
+
+      - name: Merge IAFD visible-face models into final DB
+        run: |
+          python iafd_embed.py \
+            --merge \
+            --db base_db.json \
+            --base-npz base_embeddings.npz \
+            --shards-glob "shards/**/iafd_shard_*.npz" \
+            --out-db pornstars_db.json \
+            --out-npz pornstars_db_embeddings.npz
+          ls -lh pornstars_db.json pornstars_db_embeddings.npz
+
+      - name: Upload final DB + embeddings with IAFD
+        uses: actions/upload-artifact@v4
+        with:
+          name: pornstars_db_with_iafd
+          path: |
+            pornstars_db.json
+            pornstars_db_embeddings.npz
+          retention-days: 30
