@@ -1,0 +1,95 @@
+name: Build 512-d ArcFace Embeddings
+
+on:
+  workflow_dispatch:
+    inputs:
+      workers:
+        description: "Parallel threads per runner"
+        required: false
+        default: "16"
+        type: string
+
+jobs:
+  embed:
+    name: Embed Shard ${{ matrix.shard }} / 20
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Cache ONNX models
+        uses: actions/cache@v4
+        with:
+          path: models
+          key: arcface-yunet-models-v1
+
+      - name: Compute embeddings for shard ${{ matrix.shard }}
+        run: |
+          python embed_all_models.py \
+            --shard-index ${{ matrix.shard }} \
+            --num-shards 20 \
+            --workers ${{ inputs.workers || '16' }} \
+            --checkpoint 250 \
+            --no-hashes \
+            --output-npz shard_${{ matrix.shard }}.npz
+
+      - name: Upload shard artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: emb-shard-${{ matrix.shard }}
+          path: shard_${{ matrix.shard }}.npz
+          retention-days: 3
+
+  merge:
+    name: Merge All 20 Shards
+    needs: embed
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Download all shard artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: emb-shard-*
+          path: shards
+
+      - name: Merge shards into pornstars_db_embeddings.npz
+        run: |
+          python embed_all_models.py \
+            --merge-shards "shards/**/shard_*.npz" \
+            --output-npz pornstars_db_embeddings.npz
+          ls -lh pornstars_db_embeddings.npz
+
+      - name: Upload final pornstars_db_embeddings.npz
+        uses: actions/upload-artifact@v4
+        with:
+          name: pornstars_db_embeddings
+          path: pornstars_db_embeddings.npz
+          retention-days: 30
